@@ -1,14 +1,15 @@
-import groq
 import json
 import re
+import os
 from app.core.config import settings
+
 try:
     from deep_translator import GoogleTranslator as _GT
     _DEEP_TRANSLATOR_OK = True
 except Exception:
     _DEEP_TRANSLATOR_OK = False
 
-# Language names for prompting Groq to respond in target lang
+# Language names for prompting response in target lang
 LANG_NAMES = {
     "hi": "Hindi",
     "ta": "Tamil",
@@ -29,14 +30,41 @@ LANG_NAMES = {
 
 import httpx
 
+# ── Azure OpenAI Config ───────────────────────────────────────────────────────
+AZURE_OPENAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT", "")
+AZURE_OPENAI_KEY = os.getenv("AZURE_OPENAI_KEY", "")
+AZURE_OPENAI_VERSION = os.getenv("AZURE_OPENAI_VERSION", "2024-08-01-preview")
+AZURE_OPENAI_CHAT_DEPLOYMENT = os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT", "gpt-4o")
+
+
 class GroqService:
     def __init__(self):
+        self.use_azure = False
+        
+        # 1. Try to initialize Azure OpenAI Client
+        if AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_KEY:
+            try:
+                from openai import AzureOpenAI
+                self.client = AzureOpenAI(
+                    api_key=AZURE_OPENAI_KEY,
+                    api_version=AZURE_OPENAI_VERSION,
+                    azure_endpoint=AZURE_OPENAI_ENDPOINT
+                )
+                self.fast_model = AZURE_OPENAI_CHAT_DEPLOYMENT
+                self.synthesis_model = AZURE_OPENAI_CHAT_DEPLOYMENT
+                self.use_azure = True
+                print(f"[GroqService] Initialized Azure OpenAI client on {AZURE_OPENAI_ENDPOINT} using deployment {AZURE_OPENAI_CHAT_DEPLOYMENT}")
+                return
+            except Exception as e:
+                print(f"[GroqService] Failed to initialize Azure OpenAI: {e}. Falling back to Groq...")
+
+        # 2. Fallback to Groq Client
+        import groq
         # Fast+high-RPD model for simple extraction tasks
         self.fast_model = "llama-3.1-8b-instant"
         # Best reasoning + multilingual for full legal synthesis
         self.synthesis_model = "llama-3.3-70b-versatile"
 
-        import os
         proxy_vars = {k: v for k, v in os.environ.items() if "proxy" in k.lower()}
         print(f"[GroqService] Proxy environment variables: {proxy_vars}")
 
@@ -46,7 +74,6 @@ class GroqService:
             self.client = None
             return
 
-        # Define different HTTP configurations to try
         configs = [
             {
                 "name": "Method 1: Proxy-aware (Default)",
@@ -71,7 +98,6 @@ class GroqService:
             print(f"[GroqService] Testing connection using {config['name']}...")
             try:
                 test_client = config["client"]()
-                # Run a very minimal 1-token query to verify connectivity
                 test_client.chat.completions.create(
                     model=self.fast_model,
                     messages=[{"role": "user", "content": "ping"}],
@@ -108,6 +134,10 @@ class GroqService:
         try:
             return self.client.chat.completions.create(**kwargs)
         except Exception as e:
+            if self.use_azure:
+                print(f"[GroqService] Azure OpenAI API Error: {e}")
+                raise e
+                
             is_rate_limit = "429" in str(e) or "rate_limit" in str(e).lower() or "rate limit" in str(e).lower()
             if is_rate_limit:
                 fallback_model = "llama-3.1-8b-instant" if model != "llama-3.1-8b-instant" else "llama3-8b-8192"
@@ -119,7 +149,6 @@ class GroqService:
                     print(f"[GroqService] Fallback to {fallback_model} also failed: {e2}")
                     raise e
             else:
-                # Try fallback for other server issues as well
                 fallback_model = "llama-3.1-8b-instant" if model != "llama-3.1-8b-instant" else "llama3-8b-8192"
                 print(f"[GroqService] API Error with {model}: {e}. Trying fallback model {fallback_model}...")
                 kwargs["model"] = fallback_model
@@ -129,26 +158,20 @@ class GroqService:
                     raise e
 
     def repair_json_string(self, json_str: str) -> str:
-        """Helper to fix common JSON formatting errors such as unescaped inner quotes, trailing commas, and truncated structures."""
-        # 1. Clean leading/trailing spaces
+        """Helper to fix common JSON formatting errors."""
         json_str = json_str.strip()
-        
-        # 2. Check if the JSON is truncated (doesn't end with } or ])
         if not json_str.endswith('}') and not json_str.endswith(']'):
             in_string = False
             escaped = False
             braces_stack = []
-            
             repaired_chars = []
             for char in json_str:
                 repaired_chars.append(char)
                 if char == '\\' and not escaped:
                     escaped = True
                     continue
-                
                 if char == '"' and not escaped:
                     in_string = not in_string
-                
                 if not in_string:
                     if char == '{':
                         braces_stack.append('}')
@@ -160,45 +183,34 @@ class GroqService:
                     elif char == ']':
                         if braces_stack and braces_stack[-1] == ']':
                             braces_stack.pop()
-                            
                 escaped = False
-                
             repaired_str = "".join(repaired_chars)
             if in_string:
                 repaired_str += '"'
             while braces_stack:
                 closing = braces_stack.pop()
                 repaired_str += closing
-                
             json_str = repaired_str
 
-        # Remove trailing commas before closing braces/brackets
         json_str = re.sub(r',\s*([\]}])', r'\1', json_str)
-        
         lines = json_str.splitlines()
         repaired_lines = []
-        
         field_pattern = re.compile(r'^(\s*"[a-zA-Z0-9_]+")\s*:\s*"(.*)"\s*(,?)\s*$')
-        
         for line in lines:
             m = field_pattern.match(line)
             if m:
                 key_part = m.group(1)
                 val_part = m.group(2)
                 comma_part = m.group(3)
-                # Escape double quotes that are not already escaped
                 escaped_val = re.sub(r'(?<!\\)"', r'\"', val_part)
                 repaired_lines.append(f'{key_part}: "{escaped_val}"{comma_part}')
                 continue
-                
             if ":" not in line and (line.strip().startswith('"') or line.strip().startswith('["') or line.strip().endswith('"]') or line.strip().endswith('"') or line.strip().endswith('",')):
                 stripped = line.strip()
                 indent = line[:len(line) - len(line.lstrip())]
-                
                 start_bracket = ""
                 end_bracket = ""
                 content = stripped
-                
                 if content.startswith('['):
                     start_bracket = "["
                     content = content[1:].lstrip()
@@ -208,21 +220,17 @@ class GroqService:
                 elif content.endswith('],'):
                     end_bracket = "],"
                     content = content[:-2].rstrip()
-                    
                 has_comma = False
                 if content.endswith(','):
                     has_comma = True
                     content = content[:-1].rstrip()
-                    
                 if content.startswith('"') and content.endswith('"'):
                     inner_text = content[1:-1]
                     escaped_inner = re.sub(r'(?<!\\)"', r'\"', inner_text)
                     comma_str = "," if has_comma else ""
                     repaired_lines.append(f'{indent}{start_bracket}"{escaped_inner}"{end_bracket}{comma_str}')
                     continue
-
             repaired_lines.append(line)
-            
         return "\n".join(repaired_lines)
 
     async def extract_legal_keys(self, text: str) -> list:
@@ -254,7 +262,7 @@ Output: Warrantless Arrest, BNS Section 303, Right to be informed, Petty Theft, 
             keys = content.strip().split(",")
             return [k.strip() for k in keys if len(k) < 50][:7]
         except Exception as e:
-            print(f"Groq Error: {e}")
+            print(f"[GroqService] extract_legal_keys error: {e}")
             return []
 
     async def synthesize_buddy_response(
@@ -268,22 +276,13 @@ Output: Warrantless Arrest, BNS Section 303, Right to be informed, Petty Theft, 
         conversation_history: list = [],
         doc_context: str = "",
     ) -> dict:
-        """
-        Core buddy synthesis. Returns structured JSON with situation summary,
-        rights, action steps, awareness, and a full buddy_text for TTS.
-        Synthesizes in English to optimize token budget and ensure solid reasoning,
-        then dynamically translates all text fields to the target_lang in the backend.
-        """
-        # Normalize target language code (e.g., 'hi-IN' -> 'hi')
         target_lang = target_lang.split("-")[0].split("_")[0].lower() if target_lang else "hi"
-
         keys_str = ", ".join(legal_keys) if legal_keys else "general legal situation"
         web_ctx_short = web_context[:600] if web_context else "No additional context."
         
-        # Build grounding blocks — RAG chunks are highest authority
         rag_block = ""
         if rag_context and rag_context.strip():
-            rag_block = f"\n\n{rag_context[:1200]}"  # statute chunks with [section_ref] IDs
+            rag_block = f"\n\n{rag_context[:1200]}"
 
         specialist_block = ""
         if specialist_opinion and "unavailable" not in specialist_opinion.lower() and len(specialist_opinion) > 30:
@@ -293,7 +292,6 @@ Output: Warrantless Arrest, BNS Section 303, Right to be informed, Petty Theft, 
         if doc_context and doc_context.strip():
             doc_block = f"\n\nUSER'S UPLOADED DOCUMENTS:\n{doc_context[:1000]}"
 
-        # Force English synthesis for token efficiency, rate-limit safety, and high-fidelity output.
         system_prompt = f"""You are "Legal Sarathi", a friendly legal buddy helping ordinary Indian citizens understand their rights.
 You speak like a trusted friend, not a lawyer. You are warm, clear, and empowering.
 
@@ -332,13 +330,11 @@ RULES:
 - evidence_required must list physical docs to gather immediately"""
 
         try:
-            # Build multi-turn messages: system + prior conversation + current query
             messages = [{"role": "system", "content": system_prompt}]
-            for turn in conversation_history[-6:]:  # last 6 turns max
+            for turn in conversation_history[-6:]:
                 role = turn.get("role", "user")
                 content = turn.get("content", "")
                 if role in ("user", "assistant") and content:
-                    # Truncate long prior turns to keep context window manageable
                     messages.append({"role": role, "content": content[:400]})
             messages.append({"role": "user", "content": f"Situation: {english_text}"})
 
@@ -350,7 +346,6 @@ RULES:
                 response_format={"type": "json_object"}
             )
             content = completion.choices[0].message.content.strip()
-            # Extract JSON block between first { and last }
             first_brace = content.find("{")
             last_brace = content.rfind("}")
             if first_brace != -1 and last_brace != -1:
@@ -359,31 +354,25 @@ RULES:
             try:
                 result = json.loads(content)
             except json.JSONDecodeError as jde:
-                print(f"Groq JSON parse error: {jde}. Attempting repair...")
+                print(f"[GroqService] JSON parse error: {jde}. Attempting repair...")
                 try:
                     repaired_content = self.repair_json_string(content)
                     result = json.loads(repaired_content)
-                    print("JSON repaired and parsed successfully.")
                 except Exception as repair_err:
-                    print(f"JSON repair failed: {repair_err}")
+                    print(f"[GroqService] JSON repair failed: {repair_err}")
                     raise jde
 
-            # ── Post-synthesis language guarantee ─────────────────────────────
-            # If target is not English and deep_translator is available,
-            # translate key text fields and custom helpline labels to the target_lang.
             if target_lang not in ("en", "en-IN") and _DEEP_TRANSLATOR_OK:
                 result = self._ensure_target_lang(result, target_lang, force=True)
 
             return result
         except json.JSONDecodeError as e:
-            print(f"Groq JSON parse error: {e}")
+            print(f"[GroqService] JSON parse error: {e}")
             return self._fallback_response(target_lang)
         except Exception as e:
-            print(f"Groq Buddy Synthesis Error: {e}")
+            print(f"[GroqService] Buddy Synthesis Error: {e}")
             return self._fallback_response(target_lang)
 
-    # ── Language guarantee helper ─────────────────────────────────────────────
-    # Maps 2-letter codes to deep_translator / Google Translate language codes
     _LANG_MAP = {
         "hi": "hi", "ta": "ta", "te": "te", "mr": "mr",
         "bn": "bn", "gu": "gu", "kn": "kn", "ml": "ml",
@@ -392,7 +381,6 @@ RULES:
     }
 
     def _translate_field(self, text: str, target_lang: str) -> str:
-        """Translate a single string to target_lang via deep_translator."""
         if not text or not isinstance(text, str):
             return text
         tgt = self._LANG_MAP.get(target_lang, "hi")
@@ -406,44 +394,20 @@ RULES:
         return [self._translate_field(i, target_lang) for i in items]
 
     def _ensure_target_lang(self, data: dict, target_lang: str, force: bool = False) -> dict:
-        """
-        Ensure all user-facing text fields in the dictionary are in the target language.
-        If force=True, bypass language detection and force re-translation.
-        """
         buddy = data.get("buddy_text", "")
-        
         if not force:
-            # Explicit language detection
             try:
                 from langdetect import detect
                 detected = detect(buddy)
                 if detected != "en":
-                    try:
-                        print(f"[Lang fix] buddy_text detected as '{detected}' (not en), skip re-translate")
-                    except Exception:
-                        pass
                     return data
-            except Exception as e:
-                try:
-                    print(f"[Lang fix] langdetect failed: {e}")
-                except Exception:
-                    pass
-
-            # Fallback to character set ratio if langdetect fails or says 'en'
+            except Exception:
+                pass
             non_ascii = sum(1 for c in buddy if ord(c) > 127)
             ratio = non_ascii / max(len(buddy), 1)
             if ratio > 0.40:
-                try:
-                    print(f"[Lang fix] buddy_text looks native ({ratio:.0%} non-ASCII), skip re-translate")
-                except Exception:
-                    pass
                 return data
 
-        try:
-            print(f"[Lang fix] Translating fields to '{target_lang}' (force={force})")
-        except Exception:
-            pass
-            
         str_fields = ["situation_summary", "jurisdiction_note", "awareness", "buddy_text"]
         list_fields = ["rights", "action_steps", "do_not_do", "evidence_required"]
         
@@ -454,7 +418,6 @@ RULES:
             if data.get(f):
                 data[f] = self._translate_list(data[f], target_lang)
                 
-        # Also translate help_channels label_in_lang
         channels = data.get("help_channels", [])
         if channels:
             for ch in channels:
@@ -464,9 +427,7 @@ RULES:
         return data
 
     def _fallback_response(self, lang: str) -> dict:
-        # Normalize language code (e.g., 'hi-IN' -> 'hi')
         lang = lang.split("-")[0].split("_")[0].lower() if lang else "hi"
-
         fallbacks = {
             "hi": {
                 "situation_summary": "आपकी स्थिति की जानकारी मिली।",
@@ -489,7 +450,6 @@ RULES:
         if base_resp:
             return base_resp
         
-        # Dynamically translate English fallback to target lang
         en_resp = fallbacks["en"]
         if not _DEEP_TRANSLATOR_OK:
             return en_resp
@@ -503,9 +463,6 @@ RULES:
             print(f"[Fallback Translate] Failed to translate fallback response: {e}")
             return en_resp
 
-    # ── Document Chat ─────────────────────────────────────────────────────────
-
-    # Mode-specific instructions for document chat
     _DOC_MODE_PROMPTS = {
         "summary":        "Provide a structured summary: document type, parties involved, key dates, obligations, and the user's rights.",
         "qa":             "Answer the user's question using ONLY the provided document text. If the answer is not found in the document, explicitly say so.",
@@ -522,13 +479,7 @@ RULES:
         history: str,
         target_lang: str,
     ) -> str:
-        """
-        Generate a document-specific AI response.
-        Bypasses RAG — the extracted document text is the sole context.
-        """
-        # Normalize target language code (e.g., 'hi-IN' -> 'hi')
         target_lang = target_lang.split("-")[0].split("_")[0].lower() if target_lang else "en"
-
         lang_name = LANG_NAMES.get(target_lang, "English")
         mode_instruction = self._DOC_MODE_PROMPTS.get(mode, self._DOC_MODE_PROMPTS["qa"])
 
@@ -563,4 +514,3 @@ RULES:
         except Exception as e:
             print(f"[GroqService] doc_chat_response error: {e}")
             return f"I was unable to process the document at this time. Please try again. (Error: {e})"
-

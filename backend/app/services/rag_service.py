@@ -1,11 +1,12 @@
 """
-RAG Service — Neon pgvector (primary) + local FAISS (fallback) + BM25 (sparse)
-Hybrid search: Dense + BM25 merged with Reciprocal Rank Fusion (RRF).
-Loads embedding model once at startup.
-retrieve_hybrid() → top-10 merged candidates for CrossEncoder re-ranking.
+RAG Service — Azure AI Search (primary) + Neon pgvector + local FAISS (fallback)
+Supports hybrid search (dense vector + sparse text search) using Azure AI Search
+and merges results via RRF. Maintains local FAISS and Neon fallbacks for offline support.
 """
 
-import os, pickle, time
+import os
+import time
+import pickle
 import numpy as np
 from pathlib import Path
 from typing import List, Dict, Tuple
@@ -37,6 +38,11 @@ NEON_URL = os.getenv("NEON_DATABASE_URL", "")
 TOP_K = 5
 RRF_K = 60   # RRF constant (standard value)
 
+# ── Azure AI Search Config ───────────────────────────────────────────────────
+AZURE_SEARCH_ENDPOINT = os.getenv("AZURE_SEARCH_ENDPOINT", "")
+AZURE_SEARCH_KEY = os.getenv("AZURE_SEARCH_KEY", "")
+AZURE_INDEX_NAME = os.getenv("AZURE_INDEX_NAME", "legal-chunks")
+
 
 class RAGService:
     def __init__(self):
@@ -45,6 +51,8 @@ class RAGService:
         self._chunks_meta: List[Dict] = []
         self._bm25 = None          # BM25 index (built from chunks_meta)
         self._use_neon = False
+        self._use_azure = False
+        self._azure_client = None
         self._ready = False
         self._load()
 
@@ -58,6 +66,23 @@ class RAGService:
             print(f"[RAG] Model load failed: {e}")
             return
 
+        # ── Azure AI Search Client ───────────────────────────────────────────
+        if AZURE_SEARCH_ENDPOINT and AZURE_SEARCH_KEY:
+            try:
+                from azure.core.credentials import AzureKeyCredential
+                from azure.search.documents import SearchClient
+                
+                self._azure_client = SearchClient(
+                    endpoint=AZURE_SEARCH_ENDPOINT,
+                    index_name=AZURE_INDEX_NAME,
+                    credential=AzureKeyCredential(AZURE_SEARCH_KEY)
+                )
+                self._use_azure = True
+                self._ready = True
+                print(f"[RAG] Azure AI Search initialized: {AZURE_SEARCH_ENDPOINT}")
+            except Exception as e:
+                print(f"[RAG] Azure AI Search initialization failed: {e}")
+
         # ── FAISS fallback ───────────────────────────────────────────────────
         fp = INDEX_DIR / "legal_index.faiss"
         mp = INDEX_DIR / "chunks_meta.pkl"
@@ -67,7 +92,8 @@ class RAGService:
                 self._faiss_index = faiss.read_index(str(fp))
                 with open(mp, "rb") as f:
                     self._chunks_meta = pickle.load(f)
-                self._ready = True
+                if not self._use_azure:
+                    self._ready = True
                 print(f"[RAG] FAISS loaded: {self._faiss_index.ntotal} vectors")
                 self._build_bm25()
             except Exception as e:
@@ -75,8 +101,8 @@ class RAGService:
         else:
             print(f"[RAG] No FAISS index at {fp} -- run ingest_corpus.py")
 
-        # ── Neon pgvector (preferred) ────────────────────────────────────────
-        if NEON_URL:
+        # ── Neon pgvector fallback ──────────────────────────────────────────
+        if NEON_URL and not self._use_azure:
             try:
                 import psycopg2
                 from pgvector.psycopg2 import register_vector
@@ -134,7 +160,7 @@ class RAGService:
     # ── Public API ────────────────────────────────────────────────────────────
 
     def retrieve(self, query: str, top_k: int = TOP_K) -> Tuple[List[Dict], float]:
-        """Dense-only retrieval (legacy compatibility)."""
+        """Dense-only retrieval."""
         if not self._ready or not self._model:
             return [], 0.0
 
@@ -143,8 +169,11 @@ class RAGService:
         q_emb = np.array(q_emb, dtype="float32")
 
         results = []
-        if self._use_neon:
+        if self._use_azure:
+            results = self._query_azure(q_emb[0], query, top_k)
+        elif self._use_neon:
             results = self._query_neon(q_emb[0], top_k)
+        
         if not results and self._faiss_index is not None:
             results = self._query_faiss(q_emb, top_k)
 
@@ -154,16 +183,24 @@ class RAGService:
 
     def retrieve_hybrid(self, query: str, top_k: int = 10) -> Tuple[List[Dict], float]:
         """
-        Hybrid retrieval: Dense + BM25 merged via RRF.
-        Returns up to top_k candidates for CrossEncoder re-ranking.
-        Falls back to dense-only if BM25 not available.
+        Hybrid retrieval: Dense + BM25 merged.
+        If Azure AI Search is enabled, it leverages native HNSW vector + keyword search.
+        Otherwise, falls back to local hybrid search merged via RRF.
         """
         if not self._ready or not self._model:
             return [], 0.0
 
         t = time.time()
 
-        # ── Dense retrieval ──────────────────────────────────────────────────
+        if self._use_azure:
+            q_emb = self._model.encode([query], show_progress_bar=False)
+            q_emb = np.array(q_emb, dtype="float32")
+            merged = self._query_azure(q_emb[0], query, top_k)
+            elapsed = time.time() - t
+            print(f"[RAG] Azure AI Search Hybrid: merged={len(merged)} in {elapsed:.3f}s")
+            return merged, elapsed
+
+        # ── Fallback Dense retrieval ─────────────────────────────────────────
         q_emb = self._model.encode([query], show_progress_bar=False)
         q_emb = np.array(q_emb, dtype="float32")
         
@@ -173,10 +210,10 @@ class RAGService:
         if not dense_results and self._faiss_index is not None:
             dense_results = self._query_faiss(q_emb, top_k)
 
-        # ── BM25 sparse retrieval ────────────────────────────────────────────
+        # ── Fallback BM25 sparse retrieval ───────────────────────────────────
         bm25_results = self._query_bm25(query, top_k) if self._bm25 else []
 
-        # ── RRF merge ────────────────────────────────────────────────────────
+        # ── Fallback RRF merge ───────────────────────────────────────────────
         if bm25_results:
             merged = self._rrf_merge(dense_results, bm25_results, top_k)
         else:
@@ -184,12 +221,49 @@ class RAGService:
 
         elapsed = time.time() - t
         print(
-            f"[RAG] Hybrid: dense={len(dense_results)} bm25={len(bm25_results)} "
+            f"[RAG] Fallback Hybrid: dense={len(dense_results)} bm25={len(bm25_results)} "
             f"-> merged={len(merged)} in {elapsed:.3f}s"
         )
         return merged, elapsed
 
     # ── Internal retrievers ───────────────────────────────────────────────────
+
+    def _query_azure(self, emb: np.ndarray, query: str, top_k: int) -> List[Dict]:
+        """Query Azure AI Search index using hybrid vector + keyword matching."""
+        try:
+            from azure.search.documents.models import VectorizedQuery
+            
+            vector_query = VectorizedQuery(
+                vector=emb.tolist(),
+                k_nearest_neighbors=top_k,
+                fields="embedding"
+            )
+            
+            results = self._azure_client.search(
+                search_text=query,
+                vector_queries=[vector_query],
+                top=top_k
+            )
+            
+            parsed_results = []
+            seen_refs = set()
+            for r in results:
+                ref = r.get("section_ref")
+                if ref not in seen_refs:
+                    seen_refs.add(ref)
+                    parsed_results.append({
+                        "id": r.get("id"),
+                        "section_ref": ref,
+                        "title": r.get("title"),
+                        "text": r.get("content"),
+                        "parent_content": r.get("parent_content"),
+                        "act": r.get("act"),
+                        "score": r.get("@search.score", 0.0)
+                    })
+            return parsed_results
+        except Exception as e:
+            print(f"[RAG] Azure AI Search query error: {e}")
+            return []
 
     def _query_neon(self, emb: np.ndarray, top_k: int) -> List[Dict]:
         try:
@@ -238,7 +312,6 @@ class RAGService:
         try:
             tokenized_query = query.lower().split()
             scores = self._bm25.get_scores(tokenized_query)
-            # Get top_k indices by score
             top_indices = np.argsort(scores)[::-1][:top_k]
             results = []
             seen = set()
@@ -263,10 +336,6 @@ class RAGService:
         sparse: List[Dict],
         top_k: int,
     ) -> List[Dict]:
-        """
-        Reciprocal Rank Fusion.
-        score(d) = 1/(RRF_K + rank_dense) + 1/(RRF_K + rank_sparse)
-        """
         scores: Dict[str, float] = {}
         chunk_map: Dict[str, Dict] = {}
 

@@ -13,6 +13,6 @@ class Settings(BaseSettings):
 settings = Settings()
 settings.GROQ_API_KEY = settings.GROQ_API_KEY.strip()
 
-if not settings.GROQ_API_KEY:
+if not settings.GROQ_API_KEY and not os.getenv("AZURE_OPENAI_KEY"):
     import logging
-    logging.warning("GROQ_API_KEY is empty! GroqService will fail on instantiation or queries.")
+    logging.warning("Neither GROQ_API_KEY nor AZURE_OPENAI_KEY is configured! LLM services will fail.")

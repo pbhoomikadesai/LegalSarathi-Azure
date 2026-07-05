@@ -36,3 +36,11 @@ python-jose[cryptography]==3.3.0
 langfuse==2.36.1
 ragas==0.1.21
 langchain-openai==0.1.25
+
+# ── Azure Integration SDKs ───────────────────────────────────────────────────
+azure-search-documents==11.5.0
+azure-identity==1.17.1
+azure-ai-documentintelligence==1.0.0b4
+azure-cognitiveservices-speech==1.38.0
+openai>=1.56.0
+

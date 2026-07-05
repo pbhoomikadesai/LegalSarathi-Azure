@@ -1,13 +1,6 @@
 """
-OCR Service — PaddleOCR via subprocess isolation
-
-Runs OCR in a separate subprocess using the legalsarathi2 venv Python.
-This bypasses:
-  1. The DLL lock from the running server's PaddleX 3.x instance
-  2. The PaddleX 3.x / PIR executor oneDNN crash
-  3. The venv permission issue (subprocess uses same Python binary)
-
-The subprocess uses a minimal PaddleOCR 2.x worker script.
+OCR Service — Azure AI Document Intelligence (primary) + local PaddleOCR (fallback)
+Uses Azure prebuilt-layout model for high-fidelity text extraction.
 """
 
 import io
@@ -17,13 +10,31 @@ import json
 import base64
 import subprocess
 import tempfile
-
 from pathlib import Path
+from dotenv import load_dotenv
+
+# Try three candidate paths in order, fall back to CWD
+_p1 = Path(__file__).resolve().parents[3] / ".env"
+_p2 = Path(__file__).resolve().parents[2] / ".env"
+_p3 = Path.cwd() / ".env"
+
+if _p1.exists():
+    load_dotenv(dotenv_path=str(_p1))
+elif _p2.exists():
+    load_dotenv(dotenv_path=str(_p2))
+elif _p3.exists():
+    load_dotenv(dotenv_path=str(_p3))
+else:
+    load_dotenv()
 
 # Dynamically resolve Python executable and site-packages path relative to backend folder
 _base_dir = Path(__file__).resolve().parents[2]
 _VENV_PYTHON = str(_base_dir / "venv" / "Scripts" / "python.exe")
 _VENV_SITE = str(_base_dir / "venv" / "Lib" / "site-packages")
+
+# ── Azure Document Intelligence Config ────────────────────────────────────────
+AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT = os.getenv("AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT", "")
+AZURE_DOCUMENT_INTELLIGENCE_KEY = os.getenv("AZURE_DOCUMENT_INTELLIGENCE_KEY", "")
 
 # Map application language codes → PaddleOCR 2.x language strings
 LANG_TO_PADDLEOCR = {
@@ -93,17 +104,15 @@ def _pdf_to_images(pdf_bytes: bytes, dpi: int = 200):
         return convert_from_bytes(pdf_bytes, dpi=dpi)
 
 
-def _ocr_image_bytes(img_bytes: bytes, lang: str) -> str:
-    """Run PaddleOCR in a subprocess on raw image bytes. Returns extracted text."""
+def _ocr_image_bytes_local(img_bytes: bytes, lang: str) -> str:
+    """Run local PaddleOCR in a subprocess on raw image bytes. Returns extracted text."""
     paddle_lang = LANG_TO_PADDLEOCR.get(lang, "en")
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        # Write the image to a temp file
         img_path = os.path.join(tmpdir, "img.png")
         with open(img_path, "wb") as f:
             f.write(img_bytes)
 
-        # Write the worker script to a temp file
         script_path = os.path.join(tmpdir, "worker.py")
         with open(script_path, "w") as f:
             f.write(_WORKER_SCRIPT)
@@ -115,7 +124,6 @@ def _ocr_image_bytes(img_bytes: bytes, lang: str) -> str:
                 text=True,
                 timeout=120,
             )
-            # Find the JSON output line (skip any Paddle log lines)
             for line in result.stdout.strip().splitlines():
                 line = line.strip()
                 if line.startswith("{"):
@@ -135,28 +143,85 @@ def _ocr_image_bytes(img_bytes: bytes, lang: str) -> str:
 
 
 class OCRService:
+    def __init__(self):
+        self._use_azure = False
+        self._client = None
+        self._load()
+
+    def _load(self):
+        if AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT and AZURE_DOCUMENT_INTELLIGENCE_KEY:
+            try:
+                from azure.core.credentials import AzureKeyCredential
+                from azure.ai.documentintelligence import DocumentIntelligenceClient
+                
+                self._client = DocumentIntelligenceClient(
+                    endpoint=AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT,
+                    credential=AzureKeyCredential(AZURE_DOCUMENT_INTELLIGENCE_KEY)
+                )
+                self._use_azure = True
+                print(f"[OCR] Azure AI Document Intelligence initialized: {AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT}")
+            except Exception as e:
+                print(f"[OCR] Azure AI Document Intelligence initialization failed: {e}")
+
+    def _ocr_azure(self, file_bytes: bytes) -> str:
+        """Call Azure AI Document Intelligence prebuilt-layout model."""
+        try:
+            poller = self._client.begin_analyze_document(
+                "prebuilt-layout",
+                body=file_bytes
+            )
+            result = poller.result()
+            
+            pages_text = []
+            if result.pages:
+                for page in result.pages:
+                    lines = []
+                    if page.lines:
+                        for line in page.lines:
+                            if line.content:
+                                lines.append(line.content)
+                    page_text = "\n".join(lines)
+                    pages_text.append(f"[Page {page.page_number}]\n{page_text}")
+            return "\n\n".join(pages_text)
+        except Exception as e:
+            print(f"[OCR] Azure analyze_document error: {e}")
+            return ""
+
     def extract_text(self, image_bytes: bytes, lang: str = "en") -> str:
         """OCR image bytes → clean text."""
-        text = _ocr_image_bytes(image_bytes, lang)
-        print(f"[OCR] Extracted {len(text)} chars from image (lang={lang})")
+        if self._use_azure:
+            text = self._ocr_azure(image_bytes)
+            if text:
+                print(f"[OCR] Azure Extracted {len(text)} chars from image")
+                return text
+        
+        # Fallback to local PaddleOCR
+        text = _ocr_image_bytes_local(image_bytes, lang)
+        print(f"[OCR] Local Extracted {len(text)} chars from image (lang={lang})")
         return text
 
     def extract_from_pdf(self, pdf_bytes: bytes, lang: str = "en") -> str:
-        """OCR a PDF: render each page, OCR via subprocess, join results."""
+        """OCR a PDF: render each page, OCR via subprocess/Azure, join results."""
+        if self._use_azure:
+            text = self._ocr_azure(pdf_bytes)
+            if text:
+                print(f"[OCR] Azure Extracted {len(text)} chars from PDF")
+                return text
+
+        # Fallback to local PaddleOCR
         try:
-            import io as _io
             images = _pdf_to_images(pdf_bytes)
             all_text = []
 
             for i, img in enumerate(images):
-                buf = _io.BytesIO()
+                buf = io.BytesIO()
                 img.save(buf, format="PNG")
                 img_bytes = buf.getvalue()
 
-                page_text = _ocr_image_bytes(img_bytes, lang)
+                page_text = _ocr_image_bytes_local(img_bytes, lang)
                 if page_text:
                     all_text.append(f"[Page {i + 1}]\n{page_text}")
-                print(f"[OCR] Page {i + 1}: {len(page_text)} chars")
+                print(f"[OCR] Local Page {i + 1}: {len(page_text)} chars")
 
             return "\n\n".join(all_text)
         except Exception as e:
